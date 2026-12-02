@@ -14,6 +14,11 @@ association's actual accounts and the real login accounts created by flat owners
   branch/snapshot as well.
 - **Schema changes must be additive** (new tables/columns with defaults). Never change the meaning
   of existing columns. `transactions.maint_paise` / `corpus_paise` are paise; do not convert them.
+- **Backups run every 3 days** (owner's choice, not daily) to a private Vercel Blob store, and admins
+  can press "Back up now". Never add code that deletes or prunes backups.
+- **Imports must stay add-only.** The owner had the "replace all transactions" option removed;
+  do not reintroduce any bulk delete/replace path.
+- Every owner may see every flat's dues (owner's decision, 2 Dec 2026).
 - **Ask the owner before deploying.** The production branch currently deploys on every push.
 - Never commit exported workbooks or any owner names, payments or credentials to this repository.
 

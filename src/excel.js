@@ -43,18 +43,27 @@ function splitFlatLabel(label) {
   return { code: m[1].toUpperCase(), name: m[2].trim() };
 }
 
+/** Identity of a ledger entry, used to recognise entries that are already in the ledger. */
+const entryKey = (date, month, type, flatCode, category, maint, corpus, desc) =>
+  [date, month, type, flatCode || '', (category || '').toLowerCase(), maint, corpus, (desc || '').trim()].join('|');
+
 /**
- * Import a workbook buffer. Returns { flats, categories, transactions, errors }.
- * mode 'replace' wipes existing transactions first; 'append' adds to them.
+ * Import a workbook buffer. Only ADDS data; it never deletes or overwrites anything:
+ *  - entries already in the ledger are skipped (so re-importing a file, or the app's own
+ *    export, adds nothing); genuinely repeated entries in the file beyond what the ledger
+ *    already has are still added
+ *  - existing flats keep their owner names; only unknown flats/categories are created
+ *  - all-or-nothing: if any row is invalid, nothing is imported
+ * Returns { flats, categories, transactions, duplicates, errors }.
  */
-async function importWorkbook(db, buffer, { userId, mode = 'append' } = {}) {
+async function importWorkbook(db, buffer, { userId } = {}) {
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buffer);
   const info = wb.getWorksheet('Apartment_Info');
   const ledgerWs = wb.getWorksheet('Income_Expense');
   if (!ledgerWs) throw new Error('Sheet "Income_Expense" not found');
 
-  const result = { flats: 0, categories: 0, transactions: 0, errors: [] };
+  const result = { flats: 0, categories: 0, transactions: 0, duplicates: 0, errors: [] };
 
   // 1) Parse everything in memory first (Postgres aborts a transaction on the first error,
   //    so all validation happens before touching the database).
@@ -104,18 +113,20 @@ async function importWorkbook(db, buffer, { userId, mode = 'append' } = {}) {
       result.errors.push(`Row ${i}: ${err.message}`);
     }
   });
-  if (result.errors.length && mode === 'replace') {
-    throw Object.assign(new Error('Import aborted, nothing was changed'), { details: result.errors });
+  if (result.errors.length) {
+    throw Object.assign(new Error('Import aborted, nothing was changed. Fix these rows and try again'), { details: result.errors });
   }
 
   // 2) Write in a single transaction.
   await db.tx(async (t) => {
-    const upsertFlat = (code, name) => t.run(`INSERT INTO flats (code, owner_name) VALUES ($1, $2)
-      ON CONFLICT (code) DO UPDATE SET owner_name = EXCLUDED.owner_name`, [code, name]);
+    // Adds a flat only if its code is new; never changes an existing owner name.
+    const addFlat = async (code, name) => {
+      const r = await t.run('INSERT INTO flats (code, owner_name) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING', [code, name]);
+      if (r.changes) result.flats++;
+    };
     const flatId = async (code, name) => {
-      let f = await t.get('SELECT id FROM flats WHERE code = $1', [code]);
-      if (!f) { await upsertFlat(code, name); f = await t.get('SELECT id FROM flats WHERE code = $1', [code]); result.flats++; }
-      return f.id;
+      await addFlat(code, name);
+      return (await t.get('SELECT id FROM flats WHERE code = $1', [code])).id;
     };
     const catId = async (name) => {
       let c = await t.get('SELECT id FROM categories WHERE lower(name) = lower($1)', [name]);
@@ -126,11 +137,21 @@ async function importWorkbook(db, buffer, { userId, mode = 'append' } = {}) {
       return c.id;
     };
 
-    for (const f of infoFlats) { await upsertFlat(f.code, f.name); result.flats++; }
+    for (const f of infoFlats) await addFlat(f.code, f.name);
     for (const c of infoCats) await catId(c);
-    if (mode === 'replace') await t.run('DELETE FROM transactions');
+
+    // How many times each entry already exists in the ledger.
+    const existing = new Map();
+    for (const r of await t.all(`SELECT t.txn_date, t.month, t.type, f.code AS flat_code, c.name AS category,
+        t.maint_paise, t.corpus_paise, t.description
+      FROM transactions t LEFT JOIN flats f ON f.id = t.flat_id LEFT JOIN categories c ON c.id = t.category_id`)) {
+      const k = entryKey(r.txn_date, r.month, r.type, r.flat_code, r.category, r.maint_paise, r.corpus_paise, r.description);
+      existing.set(k, (existing.get(k) || 0) + 1);
+    }
 
     for (const e of entries) {
+      const k = entryKey(e.date, e.month, e.type, e.flat?.code, e.category, e.maint, e.corpus, e.desc);
+      if (existing.get(k) > 0) { existing.set(k, existing.get(k) - 1); result.duplicates++; continue; }
       const fid = e.type === 'INC' ? await flatId(e.flat.code, e.flat.name) : null;
       const cid = e.type === 'EXP' ? await catId(e.category) : null;
       await t.run(`INSERT INTO transactions
@@ -139,7 +160,7 @@ async function importWorkbook(db, buffer, { userId, mode = 'append' } = {}) {
       [e.date, e.month, e.type, fid, cid, e.desc, e.maint, e.corpus, userId ?? null]);
       result.transactions++;
     }
-    await audit(t, userId, 'import', 'transactions', null, { mode, ...result });
+    await audit(t, userId, 'import', 'transactions', null, result);
   });
   return result;
 }

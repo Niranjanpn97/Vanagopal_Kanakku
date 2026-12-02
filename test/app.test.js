@@ -7,11 +7,21 @@ const ExcelJS = require('exceljs');
 const { createApp } = require('../src/app');
 const { hashPassword } = require('../src/auth');
 const { connect } = require('../src/db');
+const { importWorkbook } = require('../src/excel');
+
+// In-memory backup storage for tests (never touches real storage).
+const memStore = () => {
+  const files = new Map();
+  return { kind: 'memory', files,
+    async put(n, b) { if (files.has(n)) throw new Error('exists'); files.set(n, Buffer.from(b)); },
+    async get(n) { return files.get(n) || null; } };
+};
+const store = memStore();
 
 let server, base, db;
 before(async () => {
   db = await connect({ databaseUrl: '', dataDir: ':memory:' });
-  const app = createApp({ db, setupToken: 'setup-secret-123', secureCookies: false });
+  const app = createApp({ db, setupToken: 'setup-secret-123', secureCookies: false, backupStore: store, cronSecret: 'cron-secret-xyz' });
   await new Promise((r) => { server = app.listen(0, r); });
   base = `http://127.0.0.1:${server.address().port}/api`;
 });
@@ -107,31 +117,86 @@ test('cannot remove last admin', async () => {
   assert.equal(r.status, 400);
 });
 
-test('excel export round-trips through import', async () => {
+const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const upload = (cookie, buf, q = '') => fetch(`${base}/import${q}`, { method: 'POST', headers: { cookie, 'Content-Type': XLSX }, body: buf });
+
+test('re-importing the app\'s own export adds nothing and deletes nothing', async () => {
   const c = await login('admin', 'adminpass1');
   const buf = Buffer.from(await (await call(c, 'GET', '/export.xlsx')).arrayBuffer());
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buf);
   assert.deepEqual(wb.worksheets.map((w) => w.name), ['Summary', 'Income_Expense', 'Apartment_Info']);
-  const before = await (await call(c, 'GET', '/summary')).json();
-  const r = await fetch(`${base}/import?mode=replace`, { method: 'POST', headers: { cookie: c, 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }, body: buf });
-  const j = await r.json();
-  assert.equal(r.status, 200, JSON.stringify(j));
-  assert.equal(j.transactions, 4);
-  const afterS = await (await call(c, 'GET', '/summary')).json();
-  assert.deepEqual(afterS.balances, before.balances);
+  const before = await (await call(c, 'GET', '/transactions')).json();
+  for (const q of ['', '?mode=replace']) { // a stale client asking for "replace" must not delete anything
+    const r = await upload(c, buf, q);
+    const j = await r.json();
+    assert.equal(r.status, 200, JSON.stringify(j));
+    assert.equal(j.transactions, 0);
+    assert.equal(j.duplicates, before.length);
+  }
+  const after = await (await call(c, 'GET', '/transactions')).json();
+  assert.deepEqual(after.map((t) => t.id), before.map((t) => t.id));
+});
+
+test('import never overwrites owner names, and is all-or-nothing', async () => {
+  const c = await login('admin', 'adminpass1');
+  await call(c, 'PUT', '/flats/1', { owner_name: 'Renamed In App' });
+  const buf = Buffer.from(await (await call(c, 'GET', '/export.xlsx')).arrayBuffer());
+  const wb = new ExcelJS.Workbook(); await wb.xlsx.load(buf);
+  const info = wb.getWorksheet('Apartment_Info');
+  info.getCell('B2').value = `${info.getCell('A2').value} - OLD NAME FROM FILE`;
+  // Add one new valid entry and one invalid row.
+  const ws = wb.getWorksheet('Income_Expense');
+  ws.addRow([99, new Date('2027-01-01T00:00:00Z'), new Date('2027-01-05T00:00:00Z'), 'EXP.', null, null, null, 'Plumbing', 'New pipe', 300, null]);
+  ws.addRow([100, null, 'not a date', 'EXP.', null, null, null, 'Plumbing', 'Bad row', 10, null]);
+  const bad = Buffer.from(await wb.xlsx.writeBuffer());
+  const countBefore = (await (await call(c, 'GET', '/transactions')).json()).length;
+  const r1 = await upload(c, bad);
+  assert.equal(r1.status, 400);
+  assert.equal((await (await call(c, 'GET', '/transactions')).json()).length, countBefore, 'nothing imported when a row is bad');
+  ws.spliceRows(ws.rowCount, 1); // remove the bad row
+  const r2 = await (await upload(c, Buffer.from(await wb.xlsx.writeBuffer()))).json();
+  assert.equal(r2.transactions, 1);
+  const flats = await (await call(c, 'GET', '/flats')).json();
+  assert.equal(flats.find((f) => f.id === 1).owner_name, 'Renamed In App');
+});
+
+test('backups: admin-only, cron needs the secret, files restore the same ledger', async () => {
+  const owner = await login('owner', 'ownerpass1');
+  assert.equal((await call(owner, 'POST', '/backups', {})).status, 403);
+  assert.equal((await call(owner, 'GET', '/backups')).status, 403);
+  assert.equal((await fetch(`${base}/cron/backup`)).status, 401);
+  assert.equal((await fetch(`${base}/cron/backup`, { headers: { authorization: 'Bearer wrong' } })).status, 401);
+  const cr = await fetch(`${base}/cron/backup`, { headers: { authorization: 'Bearer cron-secret-xyz' } });
+  assert.equal(cr.status, 200);
+
+  const c = await login('admin', 'adminpass1');
+  assert.equal((await call(c, 'POST', '/backups', {})).status, 201);
+  const list = await (await call(c, 'GET', '/backups')).json();
+  assert.equal(list.length, 2);
+  assert.deepEqual(list.map((b) => b.reason).sort(), ['manual', 'scheduled']);
+
+  const live = await (await call(c, 'GET', '/summary')).json();
+  const full = await (await call(c, 'GET', `/backups/${list[0].id}/download?format=json`)).json();
+  assert.equal(full.tables.transactions.length, list[0].txn_count);
+  assert.ok(full.tables.users.every((u) => u.password_hash), 'logins included for restore');
+  assert.ok(!('sessions' in full.tables));
+  // The Excel backup restores to identical balances in a fresh database.
+  const xbuf = Buffer.from(await (await call(c, 'GET', `/backups/${list[0].id}/download`)).arrayBuffer());
+  const fresh = await connect({ databaseUrl: '', dataDir: ':memory:' });
+  await importWorkbook(fresh, xbuf);
+  const { balances } = require('../src/ledger');
+  assert.deepEqual(await balances(fresh), live.balances);
+  await fresh.close();
 });
 
 const SAMPLE = process.env.SAMPLE_XLSX;
 test('imports the original sample workbook', { skip: !SAMPLE || !fs.existsSync(SAMPLE || '') }, async () => {
-  const c = await login('admin', 'adminpass1');
-  const r = await fetch(`${base}/import?mode=replace`, { method: 'POST', headers: { cookie: c, 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }, body: fs.readFileSync(path.resolve(SAMPLE)) });
-  const j = await r.json();
-  assert.equal(r.status, 200, JSON.stringify(j));
-  assert.equal(j.transactions, 2);
-  const s = await (await call(c, 'GET', '/summary')).json();
-  assert.equal(s.balances.maint_paise, 0);
-  assert.equal(s.balances.corpus_paise, 50000);
-  const flats = await (await call(c, 'GET', '/flats')).json();
-  assert.equal(flats.length, 8);
+  const fresh = await connect({ databaseUrl: '', dataDir: ':memory:' });
+  const r = await importWorkbook(fresh, fs.readFileSync(path.resolve(SAMPLE)));
+  assert.equal(r.transactions, 2);
+  const { balances } = require('../src/ledger');
+  assert.deepEqual(await balances(fresh), { maint_paise: 0, corpus_paise: 50000 });
+  assert.equal((await fresh.all('SELECT * FROM flats')).length, 8);
+  await fresh.close();
 });

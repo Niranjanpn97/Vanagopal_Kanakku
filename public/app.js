@@ -481,7 +481,7 @@ async function viewSummary(el) {
 // ---------------- Admin: flats, categories, settings, import ----------------
 async function viewManage(el) {
   if (!isAdmin()) { el.innerHTML = '<div class="card">Admins only.</div>'; return; }
-  const [fl, cats, audit] = await Promise.all([flats(true), categories(true), api('/audit')]);
+  const [fl, cats, audit, backups] = await Promise.all([flats(true), categories(true), api('/audit'), api('/backups').catch(() => null)]);
   const s = me.settings;
   el.innerHTML = `
     <h1>Flats & settings</h1>
@@ -522,14 +522,29 @@ async function viewManage(el) {
       </div>
       <div class="card">
         <h2>Import from Excel</h2>
-        <p class="muted">Upload a workbook in the same format as <i>Vanagopal_Enclave_Accounts.xlsx</i> (sheets Income_Expense and Apartment_Info).</p>
+        <p class="muted">Upload a workbook in the same format as <i>Vanagopal_Enclave_Accounts.xlsx</i>.
+          Import only <b>adds</b> entries: anything already in the ledger is skipped, and nothing is ever deleted or overwritten.</p>
         <form class="form" id="imp">
           <input type="file" name="file" accept=".xlsx" required>
-          <label><span><input type="checkbox" name="replace"> Replace all existing transactions (otherwise entries are appended)</span></label>
           <div class="err" id="imperr"></div>
           <div class="actions"><button class="btn primary">Import</button></div>
         </form>
       </div>
+    </div>
+    <div class="card">
+      <div class="toolbar" style="margin-bottom:.5rem"><h2 style="margin:0">Backups</h2><span class="spacer"></span>
+        <button class="btn primary" id="backup-now">Back up now</button></div>
+      <p class="muted" style="margin-top:0">An automatic backup is saved every 3 days to private storage outside the database. Backups are never deleted.
+        Take one before any big change. <b>Excel</b> is for reading; <b>Full</b> (JSON, includes logins) is for a complete restore. Keep both private.</p>
+      ${backups === null ? '<p class="err">Could not load backups.</p>' : backups.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>When</th><th>Type</th><th class="num">Entries</th><th class="num hide-sm">Maint.</th><th class="num hide-sm">Corpus</th><th>Download</th></tr></thead>
+        <tbody>${backups.map((b) => `<tr>
+          <td>${esc(new Date(b.created_at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }))}</td>
+          <td>${b.reason === 'scheduled' ? 'Automatic' : `Manual${b.created_by ? ` · ${esc(b.created_by)}` : ''}`}</td>
+          <td class="num">${b.txn_count}</td><td class="num hide-sm">${money(b.maint_paise)}</td><td class="num hide-sm">${money(b.corpus_paise)}</td>
+          <td style="white-space:nowrap"><a class="btn small" href="/api/backups/${b.id}/download">Excel</a>
+            <a class="btn small" href="/api/backups/${b.id}/download?format=json">Full</a></td></tr>`).join('')}</tbody>
+      </table></div>` : '<p class="muted">No backups yet. Press "Back up now" to take the first one.</p>'}
     </div>
     <div class="card">
       <h2>Activity log</h2>
@@ -577,19 +592,23 @@ async function viewManage(el) {
       toast('Settings saved'); route();
     } catch (err) { alert(err.message); }
   });
+  $('#backup-now').addEventListener('click', async (e) => {
+    e.target.disabled = true; e.target.textContent = 'Backing up…';
+    try { await api('/backups', { method: 'POST', body: {} }); toast('Backup saved'); route(); }
+    catch (err) { alert(`Backup failed: ${err.message}`); e.target.disabled = false; e.target.textContent = 'Back up now'; }
+  });
   $('#imp').addEventListener('submit', async (e) => {
     e.preventDefault();
     const file = e.target.file.files[0];
-    const replace = e.target.replace.checked;
-    if (replace && !confirm('This deletes ALL existing transactions and replaces them with the file. Continue?')) return;
     try {
-      const r = await api(`/import?mode=${replace ? 'replace' : 'append'}`, {
+      const r = await api('/import', {
         method: 'POST', raw: true, body: await file.arrayBuffer(),
         contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       });
       cache = { flats: null, categories: null };
-      alert(`Imported ${r.transactions} transactions, ${r.flats} flats, ${r.categories} new categories.` +
-        (r.errors.length ? `\n\nSkipped rows:\n${r.errors.join('\n')}` : ''));
+      alert(`Added ${r.transactions} new entries.` +
+        (r.duplicates ? `\nSkipped ${r.duplicates} already in the ledger.` : '') +
+        (r.flats ? `\nAdded ${r.flats} new flats.` : '') + (r.categories ? `\nAdded ${r.categories} new categories.` : ''));
       route();
     } catch (err) {
       $('#imperr').textContent = err.message + (err.details ? `: ${err.details.join('; ')}` : '');

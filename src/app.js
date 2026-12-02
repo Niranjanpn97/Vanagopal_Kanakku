@@ -6,6 +6,7 @@ const dbm = require('./db');
 const auth = require('./auth');
 const ledger = require('./ledger');
 const excel = require('./excel');
+const backup = require('./backup');
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTH_RE = /^\d{4}-\d{2}$/;
@@ -240,10 +241,10 @@ function createApp(opts = {}) {
   });
 
   api.post('/import', auth.requireAdmin, express.raw({ type: XLSX_TYPE, limit: '4mb' }), async (req, res) => {
-    const mode = req.query.mode === 'replace' ? 'replace' : 'append';
+    // Imports only ever add entries; there is deliberately no "replace" mode.
     if (!Buffer.isBuffer(req.body) || !req.body.length) throw bad('Upload an .xlsx file');
     try {
-      res.json(await excel.importWorkbook(req.db, req.body, { userId: req.user.id, mode }));
+      res.json(await excel.importWorkbook(req.db, req.body, { userId: req.user.id }));
     } catch (e) {
       if (e.details) return res.status(400).json({ error: e.message, details: e.details });
       throw bad(`Could not read workbook: ${e.message}`);
@@ -357,6 +358,41 @@ function createApp(opts = {}) {
     if (!active) await db.run('DELETE FROM sessions WHERE user_id = $1', [uid]);
     await dbm.audit(db, req.user.id, 'update', 'user', uid, { role, active, flatId, passwordReset: !!b.password });
     res.json({ ok: true });
+  });
+
+  // ---------- Backups ----------
+  // Scheduled by Vercel Cron (vercel.json). Vercel sends "Authorization: Bearer $CRON_SECRET".
+  api.get('/cron/backup', async (req, res) => {
+    const secret = opts.cronSecret ?? process.env.CRON_SECRET;
+    if (!secret || !safeEqual(req.headers.authorization || '', `Bearer ${secret}`)) {
+      throw new HttpError(401, 'Unauthorized');
+    }
+    const row = await backup.createBackup(req.db, { reason: 'scheduled', store: opts.backupStore });
+    res.json({ ok: true, id: row.id, transactions: row.txn_count });
+  });
+
+  api.get('/backups', auth.requireAdmin, async (req, res) => {
+    res.json(await req.db.all(`SELECT b.id, b.created_at, b.reason, b.storage, b.json_bytes, b.xlsx_bytes,
+        b.txn_count, b.maint_paise, b.corpus_paise, u.username AS created_by
+      FROM backups b LEFT JOIN users u ON u.id = b.created_by ORDER BY b.id DESC LIMIT 200`));
+  });
+
+  api.post('/backups', auth.requireAdmin, async (req, res) => {
+    const row = await backup.createBackup(req.db, { reason: 'manual', userId: req.user.id, store: opts.backupStore });
+    res.status(201).json(row);
+  });
+
+  api.get('/backups/:id/download', auth.requireAdmin, async (req, res) => {
+    const b = await req.db.get('SELECT * FROM backups WHERE id = $1', [id(req.params.id)]);
+    if (!b) throw new HttpError(404, 'Not found');
+    const asJson = req.query.format === 'json';
+    const name = asJson ? b.json_path : b.xlsx_path;
+    const buf = await (opts.backupStore || backup.defaultStore()).get(name);
+    if (!buf) throw new HttpError(404, 'Backup file not found in storage');
+    res.set('Content-Type', asJson ? 'application/json' : XLSX_TYPE);
+    res.set('Content-Disposition', `attachment; filename="${path.basename(name)}"`);
+    res.set('Cache-Control', 'no-store');
+    res.send(buf);
   });
 
   // ---------- Admin: settings & audit ----------

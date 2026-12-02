@@ -73,6 +73,22 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
+-- Record of backups written to external storage (files themselves live outside the DB).
+CREATE TABLE IF NOT EXISTS backups (
+  id           SERIAL PRIMARY KEY,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  reason       TEXT NOT NULL,
+  created_by   INTEGER REFERENCES users(id),
+  storage      TEXT NOT NULL,
+  json_path    TEXT NOT NULL,
+  xlsx_path    TEXT NOT NULL,
+  json_bytes   INTEGER NOT NULL,
+  xlsx_bytes   INTEGER NOT NULL,
+  txn_count    INTEGER NOT NULL,
+  maint_paise  BIGINT NOT NULL,
+  corpus_paise BIGINT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
   id        SERIAL PRIMARY KEY,
   user_id   INTEGER REFERENCES users(id),

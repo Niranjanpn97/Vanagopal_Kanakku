@@ -39,6 +39,8 @@ Owners sign in with a temporary password and must change it first.
 | Variable | Default | Notes |
 |---|---|---|
 | `DATABASE_URL` | unset | Postgres connection string (Neon on Vercel). If unset, the embedded DB is used. **Required on Vercel.** |
+| `CRON_SECRET` | unset | Secret Vercel Cron sends to `/api/cron/backup`. Required for scheduled backups. |
+| `BLOB_READ_WRITE_TOKEN` | unset | Private Blob store for backups (set by Vercel). Locally, backups go to `data/backups/`. |
 | `SETUP_TOKEN` | unset | Enables the one-time "create first admin" screen. It stops working once an admin exists. |
 | `PORT` | `3000` | Local server only. |
 | `SECURE_COOKIES` | auto on Vercel | Set to `1` when self-hosting over HTTPS. |
@@ -56,7 +58,20 @@ Owners sign in with a temporary password and must change it first.
    After that the setup screen is permanently disabled. You can delete `SETUP_TOKEN`.
 5. As admin, go to **Flats & Settings → Import from Excel** to load the existing workbook, then create owner logins.
 
-Backups: Neon keeps point-in-time history, and **Download Excel** gives a full copy of every entry.
+### Backups
+
+- **Automatic every 3 days** (Vercel Cron, `vercel.json`, 20:30 UTC = 02:00 IST) and on demand via
+  **Flats & Settings → Backups → Back up now**.
+- Each backup is two files in a **private Vercel Blob store** (outside the database): an Excel workbook
+  in the original layout, and a full JSON dump (flats, categories, users incl. password hashes,
+  transactions, settings, activity log) for a complete restore. Backups are never deleted by the app.
+- Needs `BLOB_READ_WRITE_TOKEN` (set by connecting the Blob store to the project) and `CRON_SECRET`
+  (Vercel sends it to the cron endpoint).
+
+### Importing
+
+Import only **adds** entries. Entries already in the ledger are skipped, existing owner names are
+never changed, and a file with any invalid row is rejected as a whole. There is no "replace" mode.
 
 ### Self-hosting (alternative)
 
@@ -77,7 +92,8 @@ SAMPLE_XLSX=path/to/Vanagopal_Enclave_Accounts.xlsx npm test   # also checks imp
 ```
 src/db.js       Postgres schema (amounts in paise), pg / PGlite connection, audit log
 src/ledger.js   running balances, month summary, dues
-src/excel.js    import/export in the original workbook format
+src/excel.js    import (add-only, skips duplicates) / export in the original workbook format
+src/backup.js   backups to private storage (Excel + full JSON)
 src/auth.js     password hashing, sessions, role checks
 src/app.js      REST API (/api/...)
 public/         single-page UI (plain JS, no build step)

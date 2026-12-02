@@ -1,0 +1,25 @@
+# Vanagopal Kanakku – rules for anyone changing this app
+
+## Production data is real and must never be lost
+
+The live database (Neon Postgres connected to the Vercel project `vanagopal-kanakku`) holds the
+association's actual accounts and the real login accounts created by flat owners. The owner
+(repository admin) has instructed:
+
+- **Never delete, truncate, reset or overwrite production data or user accounts.** That includes
+  dropping or re-creating tables, "clean" re-imports, test data written to production, and
+  migrations that rewrite existing rows.
+- **Take a backup before any change that touches the database or ships new features**, and keep it.
+  At minimum: download Ledger → Excel from the live app and keep it with the owner. Prefer a Neon
+  branch/snapshot as well.
+- **Schema changes must be additive** (new tables/columns with defaults). Never change the meaning
+  of existing columns. `transactions.maint_paise` / `corpus_paise` are paise; do not convert them.
+- **Ask the owner before deploying.** The production branch currently deploys on every push.
+- Never commit exported workbooks or any owner names, payments or credentials to this repository.
+
+## Working on the code
+
+- `npm test` runs against an in-memory embedded Postgres (PGlite) and never touches production.
+- Local runs without `DATABASE_URL` use `data/pglite/`, never the live database.
+- Running totals must match the original sheet: running balance = previous + income − expense,
+  per fund, ordered by date then entry id.

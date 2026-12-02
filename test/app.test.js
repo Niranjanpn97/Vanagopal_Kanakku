@@ -55,17 +55,17 @@ test('wrong password rejected', async () => {
 test('running balances match the spreadsheet formulas', async () => {
   const c = await login('admin', 'adminpass1');
   const ok = async (b) => { const r = await call(c, 'POST', '/transactions', b); assert.equal(r.status, 201, await r.text()); };
-  await ok({ type: 'INC', txn_date: '2026-12-01', month: '2026-12', flat_id: 2, maint_amount: 1000, corpus_amount: 500 });
+  await ok({ type: 'INC', txn_date: '2026-12-01', month: '2026-12', flat_id: 2, maint_amount: 1500, corpus_amount: 500 });
   await ok({ type: 'EXP', txn_date: '2026-12-01', category_id: 3, description: 'ABC', maint_amount: 1000 });
-  await ok({ type: 'INC', txn_date: '2026-12-05', month: '2026-12', flat_id: 1, maint_amount: 1000.5, corpus_amount: 500 });
+  await ok({ type: 'INC', txn_date: '2026-12-05', month: '2026-12', flat_id: 1, maint_amount: 1500.5, corpus_amount: 500 });
   await ok({ type: 'EXP', txn_date: '2026-12-06', category_id: 1, corpus_amount: 200 });
   const rows = await (await call(c, 'GET', '/transactions')).json();
   assert.deepEqual(rows.map((r) => [r.running_maint_paise, r.running_corpus_paise]),
-    [[100000, 50000], [0, 50000], [100050, 100000], [100050, 80000]]);
+    [[150000, 50000], [50000, 50000], [200050, 100000], [200050, 80000]]);
   const s = await (await call(c, 'GET', '/summary')).json();
-  assert.equal(s.balances.maint_paise, 100050);
+  assert.equal(s.balances.maint_paise, 200050);
   assert.equal(s.balances.corpus_paise, 80000);
-  assert.equal(s.months[0].income_maint_paise, 200050);
+  assert.equal(s.months[0].income_maint_paise, 300050);
   const d = await (await call(c, 'GET', '/dues?month=2026-12')).json();
   assert.deepEqual(d.rows.map((r) => r.status), ['paid', 'paid']);
   const d2 = await (await call(c, 'GET', '/dues?month=2027-01')).json();

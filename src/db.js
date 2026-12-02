@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 const DEFAULT_SETTINGS = {
   association_name: 'Vanagopal Enclave',
-  monthly_maint_due_paise: '100000',  // ₹1000
+  monthly_maint_due_paise: '150000',  // ₹1500 (only used when the setting does not exist yet)
   monthly_corpus_due_paise: '50000',  // ₹500
 };
 const DEFAULT_CATEGORIES = ['Plumbing', 'Electrical', 'Common area cleaning', 'Maintenance', 'Other'];

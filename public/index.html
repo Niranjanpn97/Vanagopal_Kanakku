@@ -2,16 +2,23 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Vanagopal Kanakku</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Vanagopal Enclave · Accounts</title>
+  <meta name="theme-color" content="#0c1733">
+  <meta name="description" content="Maintenance accounts for Vanagopal Enclave owners">
+  <link rel="icon" type="image/png" sizes="32x32" href="/img/icon-32.png">
+  <link rel="apple-touch-icon" href="/img/icon-180.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Vanagopal">
   <link rel="stylesheet" href="/style.css">
 </head>
-<body>
+<body class="auth">
   <header id="topbar" hidden>
-    <div class="brand">
-      <span class="logo">₹</span>
-      <span id="assoc-name">Vanagopal Enclave</span>
-    </div>
+    <a class="brand" href="#/">
+      <img src="/img/icon-180.png" alt="" width="34" height="34">
+      <span><span id="assoc-name">Vanagopal Enclave</span><small>Maintenance accounts</small></span>
+    </a>
     <nav id="nav"></nav>
     <div class="who">
       <span id="who-name"></span>
@@ -20,6 +27,7 @@
     </div>
   </header>
   <main id="view"></main>
+  <footer class="site">Vanagopal Enclave · Maintenance accounts</footer>
   <dialog id="modal"><div id="modal-body"></div></dialog>
   <div id="toast" role="status" hidden></div>
   <script src="/app.js"></script>

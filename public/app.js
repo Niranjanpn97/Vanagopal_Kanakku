@@ -80,10 +80,11 @@ async function route(hash) {
   }
   const header = $('#topbar');
   header.hidden = !me;
+  document.body.classList.toggle('auth', !me || path === '/login');
   if (me) {
     $('#assoc-name').textContent = me.settings.association_name || 'Apartment';
     $('#who-name').textContent = me.display_name;
-    $('#who-role').textContent = me.role === 'admin' ? 'Admin' : 'Owner (view only)';
+    $('#who-role').textContent = me.role === 'admin' ? 'Admin' : (matchMedia('(max-width: 640px)').matches ? 'View only' : 'Owner (view only)');
     $('#who-role').className = `pill ${me.role === 'admin' ? 'admin' : ''}`;
     navLinks();
   }
@@ -101,20 +102,35 @@ $('#logout').addEventListener('click', async () => {
 $('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
 
 // ---------------- Login ----------------
+function authShell(cardHtml) {
+  return `
+    <div class="auth-wrap">
+      <div class="auth-photo" role="img" aria-label="Vanagopal Enclave building at night">
+        <div class="caption"><span>Welcome home</span><b>${esc(me?.settings?.association_name || 'Vanagopal Enclave')}</b></div>
+      </div>
+      <div class="auth-panel">
+        <div style="width:100%;display:grid;justify-items:center">
+          <div class="auth-card">${cardHtml}</div>
+          <div class="auth-foot">Owners' maintenance &amp; corpus fund accounts</div>
+        </div>
+      </div>
+    </div>`;
+}
+
 async function viewLogin(el) {
   $('#topbar').hidden = true;
+  document.body.classList.add('auth');
   const setup = await api('/setup').catch(() => ({}));
   if (setup.needs_setup) return viewSetup(el, setup);
-  el.innerHTML = `
-    <div class="card login">
-      <h1>Vanagopal Enclave<br><span class="muted" style="font-size:.95rem;font-weight:400">Maintenance accounts</span></h1>
+  el.innerHTML = authShell(`
+      <h1>Sign in</h1>
+      <p class="lead">View the apartment's maintenance accounts, dues and expenses.</p>
       <form id="f">
-        <label>Username <input name="username" autocomplete="username" required autofocus></label>
+        <label>Username <input name="username" autocomplete="username" autocapitalize="none" required autofocus></label>
         <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
         <div class="err" id="err"></div>
         <button class="btn primary">Sign in</button>
-      </form>
-    </div>`;
+      </form>`);
   $('#f').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -128,15 +144,14 @@ async function viewLogin(el) {
 
 async function viewSetup(el, setup) {
   if (!setup.setup_enabled) {
-    el.innerHTML = `<div class="card login"><h1>Setup required</h1>
-      <p>No admin account exists yet. Set the <code>SETUP_TOKEN</code> environment variable on the server,
-      or run <code>npm run create-admin</code>, then reload this page.</p></div>`;
+    el.innerHTML = authShell(`<h1>Setup required</h1>
+      <p class="lead">No admin account exists yet. Set the <code>SETUP_TOKEN</code> environment variable on the server,
+      or run <code>npm run create-admin</code>, then reload this page.</p>`);
     return;
   }
-  el.innerHTML = `
-    <div class="card login">
+  el.innerHTML = authShell(`
       <h1>Create the first admin</h1>
-      <p class="muted">This screen only works once. After an admin exists, it is disabled.</p>
+      <p class="lead">This screen only works once. After an admin exists, it is disabled.</p>
       <form id="f">
         <label>Setup code <input name="setup_token" required autocomplete="off"></label>
         <label>Your name <input name="display_name" required></label>
@@ -144,8 +159,7 @@ async function viewSetup(el, setup) {
         <label>Password (min 8 chars) <input name="password" type="password" minlength="8" required autocomplete="new-password"></label>
         <div class="err" id="err"></div>
         <button class="btn primary">Create admin & sign in</button>
-      </form>
-    </div>`;
+      </form>`);
   $('#f').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -157,6 +171,30 @@ async function viewSetup(el, setup) {
 }
 
 // ---------------- Dashboard ----------------
+function greeting() {
+  const h = new Date().getHours();
+  return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+}
+
+/** Phone-friendly list of entries (used on the dashboard). */
+function txnList(rows) {
+  if (!rows.length) return '<p class="muted">No transactions yet.</p>';
+  return `<ul class="list">${rows.map((t) => {
+    const inc = t.type === 'INC';
+    const total = t.maint_paise + t.corpus_paise;
+    // Short fund split, e.g. "1,500 + 500" (maintenance + corpus); omitted when only one fund is used.
+    const split = t.maint_paise && t.corpus_paise ? `${money(t.maint_paise)} + ${money(t.corpus_paise)}` : '';
+    return `<li>
+      <div class="ico ${inc ? 'inc' : 'exp'}">${inc ? esc(t.flat_code) : '₹'}</div>
+      <div class="main">
+        <div class="title">${inc ? esc(t.owner_name) : esc(t.category)}</div>
+        <div class="meta">${esc(dateLabel(t.txn_date))} · ${inc ? `for ${esc(monthLabel(t.month))}` : esc(t.description || monthLabel(t.month))}${t.corpus_paise && !t.maint_paise ? ' · corpus' : ''}</div>
+      </div>
+      <div class="amt ${inc ? 'inc' : 'exp'}">${inc ? '+' : '−'}${money(total)}${split ? `<small>${split}</small>` : ''}</div>
+    </li>`;
+  }).join('')}</ul>`;
+}
+
 async function viewDashboard(el) {
   const month = thisMonth();
   const [sum, dues, recent] = await Promise.all([
@@ -165,21 +203,44 @@ async function viewDashboard(el) {
   const cur = sum.months.find((m) => m.month === month) || { income_maint_paise: 0, income_corpus_paise: 0, expense_maint_paise: 0, expense_corpus_paise: 0 };
   const paid = dues.rows.filter((r) => r.status === 'paid').length;
   const pending = dues.rows.reduce((a, r) => a + r.pending_maint_paise + r.pending_corpus_paise, 0);
+  const pct = dues.rows.length ? Math.round((paid / dues.rows.length) * 100) : 0;
+  const notPaid = dues.rows.filter((r) => r.status !== 'paid');
   const last = recent.slice(-8).reverse();
+  const first = String(me.display_name || '').split(/\s+/)[0];
+  const mine = me.flat_id ? dues.rows.find((r) => r.flat_id === me.flat_id) : null;
   el.innerHTML = `
     ${me.must_change_password ? '<div class="notice">You are using a temporary password. <a href="#/account">Change it now</a>.</div>' : ''}
-    <h1>Overview</h1>
+    <section class="hero">
+      <div class="inner">
+        <div class="hello">
+          <small>${esc(me.settings.association_name || 'Vanagopal Enclave')}</small>
+          <h1>${greeting()}, ${esc(first)}</h1>
+          <p>${esc(monthLabel(month))} · ${paid} of ${dues.rows.length} flats paid</p>
+          ${mine ? `<div class="mine ${mine.status}">Your flat ${esc(mine.flat_code)}: ${mine.status === 'paid' ? `paid for ${esc(monthLabel(month))} ✓`
+            : `${money(mine.pending_maint_paise + mine.pending_corpus_paise)} due for ${esc(monthLabel(month))}`}</div>` : ''}
+        </div>
+        <div class="actions no-print">
+          ${isAdmin() ? '<button class="btn primary" id="add">+ Add entry</button>' : ''}
+          <a class="btn" href="#/dues">Dues</a>
+        </div>
+      </div>
+    </section>
     <div class="grid">
-      <div class="card stat"><div class="label">Maintenance fund balance</div><div class="value">${money(sum.balances.maint_paise)}</div><div class="sub">Running balance across all months</div></div>
-      <div class="card stat"><div class="label">Corpus fund balance</div><div class="value">${money(sum.balances.corpus_paise)}</div><div class="sub">Reserved for major works</div></div>
-      <div class="card stat"><div class="label">${esc(monthLabel(month))} collection</div><div class="value">${paid} / ${dues.rows.length} <span style="font-size:1rem" class="muted">flats</span></div><div class="sub">${pending ? `${money(pending)} pending` : 'All dues collected'}</div></div>
-      <div class="card stat"><div class="label">${esc(monthLabel(month))} spend</div><div class="value exp">${money(cur.expense_maint_paise + cur.expense_corpus_paise)}</div><div class="sub">Income ${money(cur.income_maint_paise + cur.income_corpus_paise)}</div></div>
+      <div class="card stat"><div class="label">Maintenance fund</div><div class="value">${money(sum.balances.maint_paise)}</div><div class="sub">Current balance</div></div>
+      <div class="card stat amber"><div class="label">Corpus fund</div><div class="value">${money(sum.balances.corpus_paise)}</div><div class="sub">Reserved for major works</div></div>
+      <div class="card stat green"><div class="label">${esc(monthLabel(month))} collection</div>
+        <div class="value">${paid}<span class="muted" style="font-size:1rem;font-weight:500"> / ${dues.rows.length} flats</span></div>
+        <div class="progress" aria-label="${pct}% collected"><span style="width:${pct}%"></span></div>
+        <div class="sub">${pending ? `${money(pending)} pending` : 'All dues collected'}</div></div>
+      <div class="card stat red"><div class="label">${esc(monthLabel(month))} spend</div><div class="value exp">${money(cur.expense_maint_paise + cur.expense_corpus_paise)}</div><div class="sub">Income ${money(cur.income_maint_paise + cur.income_corpus_paise)}</div></div>
     </div>
+    ${notPaid.length ? `<div class="card">
+      <div class="toolbar" style="margin-bottom:.6rem"><h2 style="margin:0">Yet to pay for ${esc(monthLabel(month))}</h2><span class="spacer"></span><a href="#/dues">Details</a></div>
+      <div class="chips">${notPaid.map((r) => `<span class="chip ${r.status}"><b>${esc(r.flat_code)}</b> ${esc(r.owner_name)}</span>`).join('')}</div>
+    </div>` : ''}
     <div class="card">
-      <div class="toolbar"><h2 style="margin:0">Recent transactions</h2><span class="spacer"></span>
-        ${isAdmin() ? '<button class="btn primary" id="add">+ Add entry</button>' : ''}
-        <a class="btn" href="#/ledger">Full ledger</a></div>
-      ${txnTable(last, { compact: true })}
+      <div class="toolbar" style="margin-bottom:.25rem"><h2 style="margin:0">Recent entries</h2><span class="spacer"></span><a href="#/ledger">Full ledger →</a></div>
+      ${txnList(last)}
     </div>`;
   $('#add')?.addEventListener('click', () => txnForm());
 }
@@ -220,7 +281,7 @@ async function viewLedger(el) {
   el.innerHTML = `
     <h1>Ledger</h1>
     <div class="toolbar">
-      <label>Month <input type="month" id="f-month" value="${esc(q.get('month') || '')}"></label>
+      <label>Month <input type="month" placeholder="YYYY-MM" id="f-month" value="${esc(q.get('month') || '')}"></label>
       <label>Type <select id="f-type"><option value="">All</option><option value="INC">Income</option><option value="EXP">Expense</option></select></label>
       <label>Flat <select id="f-flat"><option value="">All</option>${fl.map((f) => `<option value="${f.id}">${esc(f.code)} – ${esc(f.owner_name)}</option>`).join('')}</select></label>
       <label>Category <select id="f-cat"><option value="">All</option>${cats.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label>
@@ -270,7 +331,7 @@ async function txnForm(t, after) {
       <div class="seg" id="seg"><button type="button" data-t="INC">Income (owner payment)</button><button type="button" data-t="EXP">Expense</button></div>
       <div class="row">
         <label>Date paid <input type="date" name="txn_date" required value="${esc(t?.txn_date || today())}"></label>
-        <label>For month <input type="month" name="month" required value="${esc(t?.month || thisMonth())}"></label>
+        <label>For month <input type="month" placeholder="YYYY-MM" name="month" required value="${esc(t?.month || thisMonth())}"></label>
       </div>
       <label class="inc-only">Flat & owner <select name="flat_id">${fl.filter((f) => f.active || f.id === t?.flat_id).map((f) => `<option value="${f.id}">${esc(f.code)} – ${esc(f.owner_name)}</option>`).join('')}</select></label>
       <label class="exp-only">Expense category <select name="category_id">${cats.filter((c) => c.active || c.id === t?.category_id).map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label>
@@ -327,25 +388,32 @@ async function viewDues(el) {
     a.paid += r.paid_maint_paise + r.paid_corpus_paise;
     a.pend += r.pending_maint_paise + r.pending_corpus_paise; return a;
   }, { due: 0, paid: 0, pend: 0 });
+  const paidN = d.rows.filter((r) => r.status === 'paid').length;
+  const pctN = d.rows.length ? Math.round((paidN / d.rows.length) * 100) : 0;
   el.innerHTML = `
     <h1>Monthly dues</h1>
+    <div class="card stat green" style="max-width:420px">
+      <div class="label">${esc(monthLabel(month))}: ${paidN} of ${d.rows.length} flats paid</div>
+      <div class="progress"><span style="width:${pctN}%"></span></div>
+      <div class="sub">${money(tot.paid)} collected of ${money(tot.due)}${tot.pend ? ` · ${money(tot.pend)} pending` : ''}</div>
+    </div>
     <div class="toolbar">
-      <label>Month <input type="month" id="m" value="${esc(month)}"></label>
+      <label>Month <input type="month" placeholder="YYYY-MM" id="m" value="${esc(month)}"></label>
       <span class="spacer"></span>
       <span class="muted">Expected per flat: maintenance ${money(+me.settings.monthly_maint_due_paise)}, corpus ${money(+me.settings.monthly_corpus_due_paise)}</span>
     </div>
     <div class="card"><div class="table-wrap"><table>
-      <thead><tr><th>Flat</th><th>Owner</th><th>Status</th><th class="num">Maint. paid</th><th class="num">Corpus paid</th><th class="num">Pending</th><th class="hide-sm">Last paid on</th>${isAdmin() ? '<th class="no-print"></th>' : ''}</tr></thead>
+      <thead><tr><th>Flat</th><th class="hide-sm">Owner</th><th>Status</th><th class="num hide-sm">Maint. paid</th><th class="num hide-sm">Corpus paid</th><th class="num">Pending</th><th class="hide-sm">Last paid on</th>${isAdmin() ? '<th class="no-print"></th>' : ''}</tr></thead>
       <tbody>${d.rows.map((r) => `<tr>
-        <td><b>${esc(r.flat_code)}</b></td><td>${esc(r.owner_name)}</td>
+        <td><b>${esc(r.flat_code)}</b><div class="show-sm muted" style="font-size:.8rem">${esc(r.owner_name)}</div></td><td class="hide-sm">${esc(r.owner_name)}</td>
         <td><span class="pill ${r.status}">${r.status}</span></td>
-        <td class="num">${moneyOrDash(r.paid_maint_paise)}</td><td class="num">${moneyOrDash(r.paid_corpus_paise)}</td>
+        <td class="num hide-sm">${moneyOrDash(r.paid_maint_paise)}</td><td class="num hide-sm">${moneyOrDash(r.paid_corpus_paise)}</td>
         <td class="num ${r.pending_maint_paise + r.pending_corpus_paise ? 'exp' : ''}">${moneyOrDash(r.pending_maint_paise + r.pending_corpus_paise)}</td>
         <td class="hide-sm">${r.last_paid_on ? esc(dateLabel(r.last_paid_on)) : '<span class="muted">–</span>'}</td>
         ${isAdmin() ? `<td class="no-print">${r.status !== 'paid' ? `<button class="btn small" data-pay="${r.flat_id}" data-m="${r.pending_maint_paise}" data-c="${r.pending_corpus_paise}">Record payment</button>` : ''}</td>` : ''}
       </tr>`).join('')}</tbody>
-      <tfoot><tr><td colspan="3">Total (${d.rows.filter((r) => r.status === 'paid').length}/${d.rows.length} paid)</td>
-        <td class="num" colspan="2">${money(tot.paid)} of ${money(tot.due)}</td><td class="num exp">${moneyOrDash(tot.pend)}</td><td colspan="${isAdmin() ? 2 : 1}"></td></tr></tfoot>
+      <tfoot><tr><td>Total</td><td class="hide-sm"></td><td>${d.rows.filter((r) => r.status === 'paid').length}/${d.rows.length} paid</td>
+        <td class="num hide-sm" colspan="2">${money(tot.paid)} of ${money(tot.due)}</td><td class="num exp">${moneyOrDash(tot.pend)}</td><td class="hide-sm"></td>${isAdmin() ? '<td class="no-print"></td>' : ''}</tr></tfoot>
     </table></div></div>
     <p class="muted">Payments count toward the month chosen in "For month" on the entry, not the date paid. Advance or late payments are therefore attributed correctly.</p>`;
   $('#m').addEventListener('change', (e) => { location.hash = `#/dues?month=${e.target.value}`; });
@@ -369,8 +437,8 @@ async function viewSummary(el) {
   el.innerHTML = `
     <h1>Summary</h1>
     <div class="toolbar">
-      <label>From <input type="month" id="from" value="${esc(from)}"></label>
-      <label>To <input type="month" id="to" value="${esc(to)}"></label>
+      <label>From <input type="month" placeholder="YYYY-MM" id="from" value="${esc(from)}"></label>
+      <label>To <input type="month" placeholder="YYYY-MM" id="to" value="${esc(to)}"></label>
       <span class="spacer"></span>
       <a class="btn" href="/api/export.xlsx">⬇ Excel</a>
       <button class="btn" onclick="window.print()">Print</button>

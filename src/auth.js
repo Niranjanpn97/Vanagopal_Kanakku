@@ -52,7 +52,7 @@ function loadUser(getDb) {
       if (token) {
         const db = await getDb();
         const u = await db.get(`
-          SELECT u.id, u.username, u.display_name, u.role, u.flat_id, u.must_change_password, s.token
+          SELECT u.id, u.username, u.display_name, u.role, u.flat_id, u.must_change_password, u.shared, s.token
           FROM sessions s JOIN users u ON u.id = s.user_id
           WHERE s.token = $1 AND s.expires_at > $2 AND u.active`, [tokenHash(token), Date.now()]);
         req.user = u || null;

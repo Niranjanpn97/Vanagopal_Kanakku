@@ -240,6 +240,53 @@ test('owner invites: one-time, flat-bound, view-only, admin-controlled', async (
   assert.ok(!list.some((i) => 'token' in i || 'token_hash' in i), 'list never exposes tokens');
 });
 
+test('Owners Shared login: read-only, cannot change password, never admin', async () => {
+  const admin = await login('admin', 'adminpass1');
+  const r = await call(admin, 'POST', '/users', { username: 'vanagopal-owners', role: 'shared', password: 'groupPass123', flat_id: 1 });
+  assert.equal(r.status, 201, await r.text());
+  const row = await db.get('SELECT * FROM users WHERE username = $1', ['vanagopal-owners']);
+  assert.equal(row.role, 'owner');
+  assert.equal(row.shared, true);
+  assert.equal(row.flat_id, null, 'shared login is not tied to a flat');
+  assert.equal(row.must_change_password, false, 'first person in must not be forced to change it');
+
+  // Two group members signed in at once
+  const a = await login('vanagopal-owners', 'groupPass123');
+  const b = await login('vanagopal-owners', 'groupPass123');
+  const me = await (await call(a, 'GET', '/me')).json();
+  assert.equal(me.shared, true);
+  for (const p of ['/transactions', '/summary', '/dues', '/export.xlsx', '/flats']) assert.equal((await call(a, 'GET', p)).status, 200, p);
+
+  // Nothing is editable
+  assert.equal((await call(a, 'POST', '/transactions', { type: 'EXP', txn_date: '2026-12-01', category_id: 1, maint_amount: 5 })).status, 403);
+  assert.equal((await call(a, 'PUT', '/transactions/1', { type: 'EXP', txn_date: '2026-12-01', category_id: 1, maint_amount: 5 })).status, 403);
+  assert.equal((await call(a, 'DELETE', '/transactions/1', {})).status, 403);
+  assert.equal((await call(a, 'PUT', '/flats/1', { owner_name: 'x' })).status, 403);
+  assert.equal((await call(a, 'PUT', '/settings', { monthly_maint_due: 1 })).status, 403);
+  assert.equal((await call(a, 'POST', '/invites', { flat_id: 1 })).status, 403);
+  assert.equal((await call(a, 'POST', '/backups', {})).status, 403);
+
+  // Cannot change its own password, so nobody can lock the group out
+  assert.equal((await call(a, 'POST', '/me/password', { current_password: 'groupPass123', new_password: 'hijacked123' })).status, 403);
+  assert.equal((await call(b, 'GET', '/me')).status, 200, 'other members stay signed in');
+  await login('vanagopal-owners', 'groupPass123');
+
+  // Can never become admin, even via the admin's edit form
+  assert.equal((await call(admin, 'PUT', `/users/${row.id}`, { role: 'admin' })).status, 400);
+  await call(admin, 'PUT', `/users/${row.id}`, { flat_id: 2, display_name: 'Owners group' });
+  const after = await db.get('SELECT role, shared, flat_id FROM users WHERE id = $1', [row.id]);
+  assert.deepEqual({ ...after }, { role: 'owner', shared: true, flat_id: null });
+
+  // Admin rotates the password: everyone using the old one is signed out, new one works without a forced change
+  assert.equal((await call(admin, 'PUT', `/users/${row.id}`, { password: 'newGroupPass1' })).status, 200);
+  assert.equal((await call(a, 'GET', '/me')).status, 401);
+  assert.equal((await call(b, 'GET', '/me')).status, 401);
+  const c = await login('vanagopal-owners', 'newGroupPass1');
+  assert.equal((await (await call(c, 'GET', '/me')).json()).must_change_password, false);
+  // Existing logins are untouched by the new column
+  assert.equal((await db.get("SELECT shared FROM users WHERE username = 'owner'")).shared, false);
+});
+
 const SAMPLE = process.env.SAMPLE_XLSX;
 test('imports the original sample workbook', { skip: !SAMPLE || !fs.existsSync(SAMPLE || '') }, async () => {
   const fresh = await connect({ databaseUrl: '', dataDir: ':memory:' });

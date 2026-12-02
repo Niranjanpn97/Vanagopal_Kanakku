@@ -68,6 +68,13 @@ Owners sign in with a temporary password and must change it first.
 - Needs `BLOB_READ_WRITE_TOKEN` (set by connecting the Blob store to the project) and `CRON_SECRET`
   (Vercel sends it to the cron endpoint).
 
+### Owners Shared login
+
+One view-only login for the whole owners' WhatsApp group: **Users → + Add user manually → Role: Owners
+Shared**. Group members cannot change its password and it can never be made an admin. To cut off
+access (e.g. after a flat is sold), an admin resets its password, which signs out every device using
+it; then share the new password in the group.
+
 ### Owner logins (invite links)
 
 Owners get view-only logins through personal invite links: **Users → Invite owners → Invite link**

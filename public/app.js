@@ -49,6 +49,9 @@ const closeModal = () => $('#modal').close();
 async function flats(force) { if (force || !cache.flats) cache.flats = await api('/flats'); return cache.flats; }
 async function categories(force) { if (force || !cache.categories) cache.categories = await api('/categories'); return cache.categories; }
 const isAdmin = () => me?.role === 'admin';
+// "Owners Shared" = one view-only login shared in the owners' WhatsApp group.
+const roleLabel = (u, short) => (u.role === 'admin' ? 'Admin' : u.shared ? (short ? 'Shared' : 'Owners Shared')
+  : (short ? 'View only' : 'Owner (view only)'));
 
 // ---------------- Routing ----------------
 const routes = {
@@ -65,7 +68,7 @@ const routes = {
 function navLinks() {
   const items = [['/', 'Dashboard'], ['/ledger', 'Ledger'], ['/dues', 'Dues'], ['/summary', 'Summary']];
   if (isAdmin()) items.push(['/manage', 'Flats & Settings'], ['/users', 'Users']);
-  items.push(['/account', 'My account']);
+  if (!me.shared) items.push(['/account', 'My account']); // shared login cannot change its password
   const cur = location.hash.slice(1) || '/';
   $('#nav').innerHTML = items.map(([h, l]) =>
     `<a href="#${h}" class="${cur.split('?')[0] === h ? 'active' : ''}">${l}</a>`).join('');
@@ -86,7 +89,7 @@ async function route(hash) {
   if (me) {
     $('#assoc-name').textContent = me.settings.association_name || 'Apartment';
     $('#who-name').textContent = me.display_name;
-    $('#who-role').textContent = me.role === 'admin' ? 'Admin' : (matchMedia('(max-width: 640px)').matches ? 'View only' : 'Owner (view only)');
+    $('#who-role').textContent = roleLabel(me, matchMedia('(max-width: 640px)').matches);
     $('#who-role').className = `pill ${me.role === 'admin' ? 'admin' : ''}`;
     navLinks();
   }
@@ -697,7 +700,7 @@ async function viewUsers(el) {
       <thead><tr><th>Username</th><th>Name</th><th>Role</th><th>Flat</th><th>Status</th><th></th></tr></thead>
       <tbody>${users.map((u) => `<tr class="${u.active ? '' : 'muted'}">
         <td>${esc(u.username)}</td><td>${esc(u.display_name)}</td>
-        <td><span class="pill ${u.role === 'admin' ? 'admin' : ''}">${u.role}</span></td>
+        <td><span class="pill ${u.role === 'admin' ? 'admin' : u.shared ? 'partial' : ''}">${esc(roleLabel(u))}</span></td>
         <td>${esc(u.flat_code || '–')}</td>
         <td>${u.active ? (u.must_change_password ? 'Temp. password' : 'Active') : 'Disabled'}</td>
         <td><button class="btn small" data-u="${u.id}">Edit</button></td></tr>`).join('')}</tbody>
@@ -709,17 +712,31 @@ async function viewUsers(el) {
       ${u ? '' : '<label>Username <input name="username" required pattern="[a-zA-Z0-9._\\-]{3,32}" placeholder="e.g. s3-niranjan"></label>'}
       <label>Display name <input name="display_name" value="${esc(u?.display_name || '')}" required></label>
       <div class="row">
-        <label>Role <select name="role"><option value="owner">Owner (view only)</option><option value="admin">Admin</option></select></label>
+        <label>Role <select name="role"><option value="owner">Owner (view only)</option>
+          <option value="shared">Owners Shared (one view-only login for the group)</option><option value="admin">Admin</option></select></label>
         <label>Flat <select name="flat_id">${flatOpts(u?.flat_id)}</select></label>
       </div>
-      <label>${u ? 'Reset password (leave blank to keep)' : 'Temporary password'} <input name="password" type="text" minlength="8" ${u ? '' : 'required'} autocomplete="new-password"></label>
+      <label><span id="pwlabel">${u ? 'Reset password (leave blank to keep)' : 'Temporary password'}</span> <input name="password" type="text" minlength="8" ${u ? '' : 'required'} autocomplete="new-password"></label>
       ${u ? `<label><span><input type="checkbox" name="active" ${u.active ? 'checked' : ''}> Account enabled</span></label>` : ''}
-      <p class="muted" style="margin:0">The user will be asked to change a temporary password after signing in.</p>
+      <p class="muted" style="margin:0" id="pwnote">The user will be asked to change a temporary password after signing in.</p>
       <div class="err" id="ue"></div>
       <div class="actions"><button type="button" class="btn" id="c">Cancel</button><button class="btn primary">${u ? 'Save' : 'Create'}</button></div>
     </form>`, (m) => {
     const f = $('#uf', m);
-    f.role.value = u?.role || 'owner';
+    f.role.value = u?.shared ? 'shared' : (u?.role || 'owner');
+    const paintRole = () => {
+      const sh = f.role.value === 'shared';
+      f.flat_id.disabled = sh;
+      if (sh) f.flat_id.value = '';
+      if (sh && !u && !f.display_name.value) f.display_name.value = 'Owners (shared)';
+      $('#pwlabel', m).textContent = u ? 'Reset password (leave blank to keep)' : sh ? 'Password (to share in the group)' : 'Temporary password';
+      $('#pwnote', m).textContent = sh
+        ? 'Share the username and password in the owners\' WhatsApp group. It is view-only, members cannot change its password, and resetting it here signs out everyone using it.'
+        : 'The user will be asked to change a temporary password after signing in.';
+    };
+    if (u?.shared) f.role.disabled = true; // a shared login stays shared and can never become admin
+    f.role.addEventListener('change', paintRole);
+    paintRole();
     f.flat_id.addEventListener('change', () => {
       if (!f.display_name.value) {
         const fo = fl.find((x) => x.id === Number(f.flat_id.value));
@@ -774,11 +791,16 @@ async function viewUsers(el) {
 
 // ---------------- Account ----------------
 async function viewAccount(el) {
+  if (me.shared) {
+    el.innerHTML = `<h1>My account</h1><div class="card" style="max-width:460px">
+      <p>This is the shared owners' login. Its password can only be changed by an admin.</p></div>`;
+    return;
+  }
   el.innerHTML = `
     <h1>My account</h1>
     ${me.must_change_password ? '<div class="notice">Please set your own password before continuing.</div>' : ''}
     <div class="card" style="max-width:420px">
-      <p><b>${esc(me.display_name)}</b> · ${esc(me.username)} · ${me.role === 'admin' ? 'Admin' : 'Owner (view only)'}</p>
+      <p><b>${esc(me.display_name)}</b> · ${esc(me.username)} · ${esc(roleLabel(me))}</p>
       <form class="form" id="pf">
         <label>Current password <input type="password" name="current_password" required autocomplete="current-password"></label>
         <label>New password (min 8 chars) <input type="password" name="new_password" minlength="8" required autocomplete="new-password"></label>

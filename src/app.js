@@ -158,6 +158,7 @@ function createApp(opts = {}) {
   });
 
   api.post('/me/password', auth.requireAuth, async (req, res) => {
+    if (req.user.shared) throw new HttpError(403, 'The shared login\'s password can only be changed by an admin.');
     const db = req.db;
     const { current_password, new_password } = req.body || {};
     const u = await db.get('SELECT password_hash FROM users WHERE id = $1', [req.user.id]);
@@ -305,7 +306,7 @@ function createApp(opts = {}) {
 
   // ---------- Admin: users ----------
   api.get('/users', auth.requireAdmin, async (req, res) => {
-    res.json(await req.db.all(`SELECT u.id, u.username, u.display_name, u.role, u.flat_id, u.active,
+    res.json(await req.db.all(`SELECT u.id, u.username, u.display_name, u.role, u.shared, u.flat_id, u.active,
       u.must_change_password, u.created_at, f.code AS flat_code
       FROM users u LEFT JOIN flats f ON f.id = u.flat_id ORDER BY u.role, u.username`));
   });
@@ -314,15 +315,18 @@ function createApp(opts = {}) {
     const b = req.body || {};
     const username = String(b.username || '').trim().toLowerCase();
     if (!/^[a-z0-9._-]{3,32}$/.test(username)) throw bad('Username: 3-32 chars, letters/numbers/._-');
+    // role 'shared' = "Owners Shared": a view-only owner login for the whole group.
+    const shared = b.role === 'shared';
     const role = b.role === 'admin' ? 'admin' : 'owner';
     const err = auth.validatePassword(b.password);
     if (err) throw bad(err);
-    const flatId = b.flat_id ? Number(b.flat_id) : null;
-    const display = String(b.display_name || username).trim();
+    const flatId = !shared && b.flat_id ? Number(b.flat_id) : null;
+    const display = String(b.display_name || (shared ? 'Owners (shared)' : username)).trim();
     try {
-      const r = await req.db.get(`INSERT INTO users (username, display_name, password_hash, role, flat_id)
-        VALUES ($1, $2, $3, $4, $5) RETURNING id`, [username, display, await auth.hashPassword(b.password), role, flatId]);
-      await dbm.audit(req.db, req.user.id, 'create', 'user', r.id, { username, role, flatId });
+      const r = await req.db.get(`INSERT INTO users (username, display_name, password_hash, role, flat_id, shared, must_change_password)
+        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+      [username, display, await auth.hashPassword(b.password), role, flatId, shared, !shared]);
+      await dbm.audit(req.db, req.user.id, 'create', 'user', r.id, { username, role, shared, flatId });
       res.status(201).json({ id: r.id });
     } catch (e) {
       if (dbm.isUniqueViolation(e)) throw bad('Username already exists');
@@ -336,7 +340,9 @@ function createApp(opts = {}) {
     const b = req.body || {};
     const u = await db.get('SELECT * FROM users WHERE id = $1', [uid]);
     if (!u) throw new HttpError(404, 'Not found');
-    const role = b.role === 'admin' ? 'admin' : b.role === 'owner' ? 'owner' : u.role;
+    // A shared login is always a view-only owner; it can never be turned into an admin.
+    if (u.shared && b.role === 'admin') throw bad('The shared login can never be an admin.');
+    const role = u.shared ? 'owner' : b.role === 'admin' ? 'admin' : b.role === 'owner' ? 'owner' : u.role;
     const active = b.active === undefined ? u.active : !!b.active;
     if (u.role === 'admin' && (role !== 'admin' || !active)) {
       const { n } = await db.get("SELECT COUNT(*)::int AS n FROM users WHERE role='admin' AND active");
@@ -346,13 +352,14 @@ function createApp(opts = {}) {
       const err = auth.validatePassword(b.password);
       if (err) throw bad(err);
     }
-    const flatId = b.flat_id === undefined ? u.flat_id : (b.flat_id ? Number(b.flat_id) : null);
+    const flatId = u.shared ? null : b.flat_id === undefined ? u.flat_id : (b.flat_id ? Number(b.flat_id) : null);
     const display = b.display_name ? String(b.display_name).trim() : u.display_name;
     await db.run('UPDATE users SET role=$1, active=$2, flat_id=$3, display_name=$4 WHERE id=$5',
       [role, active, flatId, display, uid]);
     if (b.password) {
-      await db.run('UPDATE users SET password_hash=$1, must_change_password=TRUE WHERE id=$2',
-        [await auth.hashPassword(b.password), uid]);
+      // Shared login: the new password goes to the group, so don't force a change on first use.
+      await db.run('UPDATE users SET password_hash=$1, must_change_password=$2 WHERE id=$3',
+        [await auth.hashPassword(b.password), !u.shared, uid]);
       await db.run('DELETE FROM sessions WHERE user_id = $1', [uid]);
     }
     if (!active) await db.run('DELETE FROM sessions WHERE user_id = $1', [uid]);

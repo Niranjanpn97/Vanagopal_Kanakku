@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS users (
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_uq ON users (lower(username));
+-- "Owners Shared": one view-only login whose credentials are shared in the owners' WhatsApp group.
+-- Additive column (metadata-only, existing rows get FALSE). Shared logins are always role 'owner',
+-- cannot change their own password and are never forced to.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS shared BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- One row per ledger line, mirroring the Income_Expense sheet.
 -- Amounts in paise (integer) to avoid floating point drift.

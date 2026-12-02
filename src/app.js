@@ -360,6 +360,86 @@ function createApp(opts = {}) {
     res.json({ ok: true });
   });
 
+  // ---------- Owner invites ----------
+  // Tokens travel in the JSON body (never the URL path) so they don't end up in request logs.
+  const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const inviteStatus = (i) => (i.revoked_at ? 'cancelled' : i.used_at ? 'used'
+    : Number(i.expires_at) < Date.now() ? 'expired' : 'pending');
+  const findInvite = (db, token) => db.get(`SELECT i.*, f.code AS flat_code, f.owner_name
+    FROM invites i JOIN flats f ON f.id = i.flat_id WHERE i.token_hash = $1`, [auth.tokenHash(String(token || ''))]);
+
+  api.get('/invites', auth.requireAdmin, async (req, res) => {
+    const rows = await req.db.all(`SELECT i.id, i.flat_id, f.code AS flat_code, f.owner_name, i.created_at, i.expires_at,
+        i.used_at, i.revoked_at, cu.username AS created_by, uu.username AS used_by_username, uu.display_name AS used_by_name
+      FROM invites i JOIN flats f ON f.id = i.flat_id
+      LEFT JOIN users cu ON cu.id = i.created_by LEFT JOIN users uu ON uu.id = i.used_by
+      ORDER BY i.id DESC LIMIT 200`);
+    res.json(rows.map((i) => ({ ...i, status: inviteStatus(i) })));
+  });
+
+  api.post('/invites', auth.requireAdmin, async (req, res) => {
+    const flatId = Number(req.body?.flat_id);
+    const flat = Number.isInteger(flatId) && await req.db.get('SELECT * FROM flats WHERE id = $1 AND active', [flatId]);
+    if (!flat) throw bad('Select a valid flat');
+    const token = crypto.randomBytes(24).toString('base64url');
+    const expires = Date.now() + INVITE_TTL_MS;
+    const r = await req.db.get(`INSERT INTO invites (token_hash, flat_id, created_by, expires_at)
+      VALUES ($1, $2, $3, $4) RETURNING id`, [auth.tokenHash(token), flatId, req.user.id, expires]);
+    await dbm.audit(req.db, req.user.id, 'create', 'invite', r.id, { flat: flat.code });
+    // The raw token is returned once and never stored.
+    res.status(201).json({ id: r.id, token, flat_code: flat.code, owner_name: flat.owner_name, expires_at: expires });
+  });
+
+  api.post('/invites/:id/cancel', auth.requireAdmin, async (req, res) => {
+    const iid = id(req.params.id);
+    const r = await req.db.run('UPDATE invites SET revoked_at = now() WHERE id = $1 AND used_at IS NULL AND revoked_at IS NULL', [iid]);
+    if (!r.changes) throw bad('Only unused invites can be cancelled');
+    await dbm.audit(req.db, req.user.id, 'cancel', 'invite', iid, null);
+    res.json({ ok: true });
+  });
+
+  // Public: is this invite usable? Returns only the flat it is for.
+  api.post('/invite/check', async (req, res) => {
+    const i = await findInvite(req.db, req.body?.token);
+    if (!i) return res.status(404).json({ error: 'This invite link is not valid.' });
+    const status = inviteStatus(i);
+    if (status !== 'pending') {
+      return res.status(410).json({ error: status === 'used' ? 'This invite link has already been used.'
+        : status === 'expired' ? 'This invite link has expired. Ask the admin for a new one.'
+          : 'This invite link was cancelled. Ask the admin for a new one.' });
+    }
+    res.json({ flat_code: i.flat_code, owner_name: i.owner_name, association_name: (await dbm.getSettings(req.db)).association_name });
+  });
+
+  // Public: accept an invite -> creates a view-only owner login for that flat and signs it in.
+  api.post('/invite/accept', async (req, res) => {
+    const b = req.body || {};
+    const username = String(b.username || '').trim().toLowerCase();
+    if (!/^[a-z0-9._-]{3,32}$/.test(username)) throw bad('Username: 3-32 characters, letters/numbers/. _ -');
+    const display = String(b.display_name || '').trim().slice(0, 80);
+    if (!display) throw bad('Enter your name');
+    const err = auth.validatePassword(b.password);
+    if (err) throw bad(err);
+    const hash = await auth.hashPassword(b.password);
+    const tokenHash = auth.tokenHash(String(b.token || ''));
+    const user = await req.db.tx(async (t) => {
+      const i = await t.get('SELECT * FROM invites WHERE token_hash = $1 FOR UPDATE', [tokenHash]);
+      if (!i) throw new HttpError(404, 'This invite link is not valid.');
+      if (inviteStatus(i) !== 'pending') throw new HttpError(410, 'This invite link can no longer be used. Ask the admin for a new one.');
+      if (await t.get('SELECT 1 FROM users WHERE lower(username) = lower($1)', [username])) {
+        throw bad('That username is taken. Choose another.');
+      }
+      const u = await t.get(`INSERT INTO users (username, display_name, password_hash, role, flat_id, must_change_password)
+        VALUES ($1, $2, $3, 'owner', $4, FALSE) RETURNING id`, [username, display, hash, i.flat_id]);
+      await t.run('UPDATE invites SET used_at = now(), used_by = $1 WHERE id = $2', [u.id, i.id]);
+      await dbm.audit(t, u.id, 'accept', 'invite', i.id, { username, flat_id: i.flat_id });
+      return u;
+    });
+    const token = await auth.createSession(req.db, user.id);
+    res.set('Set-Cookie', auth.cookieHeader(token, { secure: secureCookies }));
+    res.status(201).json({ ok: true });
+  });
+
   // ---------- Backups ----------
   // Scheduled by Vercel Cron (vercel.json). Vercel sends "Authorization: Bearer $CRON_SECRET".
   api.get('/cron/backup', async (req, res) => {

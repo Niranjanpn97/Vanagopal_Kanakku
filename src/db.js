@@ -73,6 +73,20 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
+-- One-time invite links for owners to create their own (view-only) login.
+-- Only a hash of the token is stored; invites are revoked/used, never deleted.
+CREATE TABLE IF NOT EXISTS invites (
+  id           SERIAL PRIMARY KEY,
+  token_hash   TEXT NOT NULL UNIQUE,
+  flat_id      INTEGER NOT NULL REFERENCES flats(id),
+  created_by   INTEGER REFERENCES users(id),
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at   BIGINT NOT NULL,
+  used_at      TIMESTAMPTZ,
+  used_by      INTEGER REFERENCES users(id),
+  revoked_at   TIMESTAMPTZ
+);
+
 -- Record of backups written to external storage (files themselves live outside the DB).
 CREATE TABLE IF NOT EXISTS backups (
   id           SERIAL PRIMARY KEY,

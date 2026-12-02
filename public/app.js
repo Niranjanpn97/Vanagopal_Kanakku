@@ -74,13 +74,15 @@ function navLinks() {
 async function route(hash) {
   if (hash && location.hash !== hash) { location.hash = hash; return; }
   const path = (location.hash.slice(1) || '/').split('?')[0];
-  if (!me && path !== '/login') {
+  const isJoin = path.startsWith('/join/');
+  if (!me && path !== '/login' && !isJoin) {
     try { me = await api('/me'); } catch { me = null; }
     if (!me) { location.hash = '#/login'; return; }
   }
   const header = $('#topbar');
   header.hidden = !me;
-  document.body.classList.toggle('auth', !me || path === '/login');
+  document.body.classList.toggle('auth', !me || path === '/login' || isJoin);
+  if (isJoin) header.hidden = true;
   if (me) {
     $('#assoc-name').textContent = me.settings.association_name || 'Apartment';
     $('#who-name').textContent = me.display_name;
@@ -88,7 +90,8 @@ async function route(hash) {
     $('#who-role').className = `pill ${me.role === 'admin' ? 'admin' : ''}`;
     navLinks();
   }
-  const view = routes[path] || viewDashboard;
+  if ($('#modal').open) closeModal(); // never leave a dialog over a different page
+  const view = isJoin ? viewJoin : (routes[path] || viewDashboard);
   const el = $('#view');
   el.innerHTML = '<p class="muted">Loading…</p>';
   try { await view(el); } catch (e) { el.innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
@@ -139,6 +142,44 @@ async function viewLogin(el) {
       me = await api('/me');
       route(me.must_change_password ? '#/account' : '#/');
     } catch (err) { $('#err').textContent = err.message; }
+  });
+}
+
+// ---------------- Join via invite link ----------------
+async function viewJoin(el) {
+  document.body.classList.add('auth');
+  const token = (location.hash.split('/join/')[1] || '').split('?')[0];
+  let inv;
+  try { inv = await api('/invite/check', { method: 'POST', body: { token } }); } catch (e) {
+    el.innerHTML = authShell(`<h1>Invite link</h1><p class="lead">${esc(e.message)}</p>
+      <a class="btn primary" href="#/login" style="justify-content:center">Go to sign in</a>`);
+    return;
+  }
+  el.innerHTML = authShell(`
+      <h1>Create your login</h1>
+      <p class="lead">For flat <b>${esc(inv.flat_code)}</b> (${esc(inv.owner_name)}). You'll be able to view the
+        apartment's accounts, dues and expenses. This link works once.</p>
+      <form id="f">
+        <label>Your name <input name="display_name" required maxlength="80" value="${esc(inv.owner_name)}"></label>
+        <label>Choose a username <input name="username" required autocapitalize="none" autocomplete="username"
+          pattern="[a-zA-Z0-9._\\-]{3,32}" placeholder="e.g. ${esc(inv.flat_code.toLowerCase())}-name"></label>
+        <label>Choose a password (min 8 characters) <input name="password" type="password" minlength="8" required autocomplete="new-password"></label>
+        <label>Confirm password <input name="confirm" type="password" minlength="8" required autocomplete="new-password"></label>
+        <div class="err" id="err"></div>
+        <button class="btn primary">Create login</button>
+      </form>`);
+  $('#f').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const b = Object.fromEntries(new FormData(e.target));
+    if (b.password !== b.confirm) { $('#err').textContent = 'Passwords do not match'; return; }
+    const btn = e.target.querySelector('button'); btn.disabled = true;
+    try {
+      await api('/invite/accept', { method: 'POST', body: { token, display_name: b.display_name, username: b.username, password: b.password } });
+      me = await api('/me');
+      history.replaceState(null, '', '#/'); // drop the token from the address bar
+      toast('Welcome! Your login is ready.');
+      route();
+    } catch (err) { $('#err').textContent = err.message; btn.disabled = false; }
   });
 }
 
@@ -619,12 +660,39 @@ async function viewManage(el) {
 // ---------------- Admin: users ----------------
 async function viewUsers(el) {
   if (!isAdmin()) { el.innerHTML = '<div class="card">Admins only.</div>'; return; }
-  const [users, fl] = await Promise.all([api('/users'), flats()]);
+  const [users, fl, invites] = await Promise.all([api('/users'), flats(true), api('/invites')]);
+  const loginsByFlat = {}; users.filter((u) => u.active && u.flat_id).forEach((u) => { loginsByFlat[u.flat_id] = (loginsByFlat[u.flat_id] || 0) + 1; });
+  const pendingByFlat = {}; invites.filter((i) => i.status === 'pending').forEach((i) => { pendingByFlat[i.flat_id] = (pendingByFlat[i.flat_id] || 0) + 1; });
+  const inviteLabel = { pending: 'Waiting', used: 'Used', expired: 'Expired', cancelled: 'Cancelled' };
   const flatOpts = (sel) => `<option value="">—</option>${fl.map((f) => `<option value="${f.id}" ${f.id === sel ? 'selected' : ''}>${esc(f.code)} – ${esc(f.owner_name)}</option>`).join('')}`;
   el.innerHTML = `
     <h1>Users</h1>
     <p class="muted"><b>Admin</b> can add, edit and delete entries and manage users. <b>Owner</b> can view the ledger, dues and summaries, and download Excel, but cannot change anything.</p>
-    <div class="toolbar"><span class="spacer"></span><button class="btn primary" id="add">+ Add user</button></div>
+    <div class="card">
+      <h2>Invite owners</h2>
+      <p class="muted" style="margin-top:0">Create a personal link for a flat and send it to that owner on WhatsApp. They open it and set their own
+        username and password. The login is <b>view-only</b>, the link works <b>once</b> and expires in <b>7 days</b>.
+        Send each link privately; anyone who opens it first gets that flat's login.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Flat</th><th class="hide-sm">Owner</th><th>Logins</th><th class="hide-sm">Pending links</th><th></th></tr></thead>
+        <tbody>${fl.filter((f) => f.active).map((f) => `<tr>
+          <td><b>${esc(f.code)}</b><div class="show-sm muted" style="font-size:.8rem">${esc(f.owner_name)}</div></td>
+          <td class="hide-sm">${esc(f.owner_name)}</td>
+          <td>${loginsByFlat[f.id] ? `<span class="pill paid">${loginsByFlat[f.id]}</span>` : '<span class="pill">none</span>'}</td>
+          <td class="hide-sm">${pendingByFlat[f.id] || '–'}</td>
+          <td class="num"><button class="btn small" data-invite="${f.id}">Invite link</button></td></tr>`).join('')}</tbody>
+      </table></div>
+      ${invites.length ? `<h2 style="margin-top:1rem">Invite links</h2><div class="table-wrap"><table>
+        <thead><tr><th>Flat</th><th>Status</th><th class="hide-sm">Created</th><th>Used by</th><th></th></tr></thead>
+        <tbody>${invites.map((i) => `<tr>
+          <td><b>${esc(i.flat_code)}</b></td>
+          <td><span class="pill ${i.status === 'used' ? 'paid' : i.status === 'pending' ? 'partial' : ''}">${inviteLabel[i.status]}</span></td>
+          <td class="hide-sm">${esc(new Date(i.created_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }))}${i.created_by ? ` · ${esc(i.created_by)}` : ''}</td>
+          <td>${i.used_by_username ? `${esc(i.used_by_name)} <span class="muted">(${esc(i.used_by_username)})</span>` : '<span class="muted">–</span>'}</td>
+          <td class="num">${i.status === 'pending' ? `<button class="btn small danger" data-cancel-invite="${i.id}">Cancel</button>` : ''}</td></tr>`).join('')}</tbody>
+      </table></div>` : ''}
+    </div>
+    <div class="toolbar"><h2 style="margin:0">All logins</h2><span class="spacer"></span><button class="btn" id="add">+ Add user manually</button></div>
     <div class="card"><div class="table-wrap"><table>
       <thead><tr><th>Username</th><th>Name</th><th>Role</th><th>Flat</th><th>Status</th><th></th></tr></thead>
       <tbody>${users.map((u) => `<tr class="${u.active ? '' : 'muted'}">
@@ -671,6 +739,36 @@ async function viewUsers(el) {
     });
   });
   $('#add').addEventListener('click', () => form(null));
+  el.querySelectorAll('[data-invite]').forEach((b) => b.addEventListener('click', async () => {
+    const f = fl.find((x) => x.id === Number(b.dataset.invite));
+    if (loginsByFlat[f.id] && !confirm(`Flat ${f.code} already has ${loginsByFlat[f.id]} login(s). Create another invite link (e.g. for a family member)?`)) return;
+    let inv;
+    try { inv = await api('/invites', { method: 'POST', body: { flat_id: f.id } }); } catch (err) { alert(err.message); return; }
+    const link = `${location.origin}/#/join/${inv.token}`;
+    const assoc = me.settings.association_name || 'Vanagopal Enclave';
+    const msg = `Hi ${f.owner_name}, here is your personal link to view the ${assoc} maintenance accounts for flat ${f.code}.\n\n` +
+      `Open it to create your own login (view only):\n${link}\n\nThe link works once and expires in 7 days. Please don't forward it.`;
+    openModal(`
+      <h2>Invite link for ${esc(f.code)}</h2>
+      <p class="muted" style="margin-top:0">Send this to <b>${esc(f.owner_name)}</b> only. It is shown just once; if you lose it, cancel it and create a new one.</p>
+      <textarea id="invmsg" rows="7" style="width:100%" readonly>${esc(msg)}</textarea>
+      <div class="actions" style="display:flex;gap:.5rem;justify-content:flex-end;margin-top:.75rem;flex-wrap:wrap">
+        <button class="btn" id="copy">Copy message</button>
+        <a class="btn primary" id="wa" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(msg)}">Share on WhatsApp</a>
+        <button class="btn" id="done">Done</button>
+      </div>`, (m) => {
+      $('#copy', m).addEventListener('click', async () => {
+        try { await navigator.clipboard.writeText(msg); } catch { $('#invmsg', m).select(); document.execCommand('copy'); }
+        toast('Copied');
+      });
+      $('#done', m).addEventListener('click', () => { closeModal(); route(); });
+    });
+  }));
+  el.querySelectorAll('[data-cancel-invite]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Cancel this invite link? It will stop working. Existing logins are not affected.')) return;
+    try { await api(`/invites/${b.dataset.cancelInvite}/cancel`, { method: 'POST', body: {} }); toast('Link cancelled'); route(); }
+    catch (err) { alert(err.message); }
+  }));
   el.querySelectorAll('[data-u]').forEach((b) => b.addEventListener('click', () => form(users.find((x) => x.id === Number(b.dataset.u)))));
 }
 

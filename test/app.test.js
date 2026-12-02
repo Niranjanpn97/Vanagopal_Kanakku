@@ -190,6 +190,56 @@ test('backups: admin-only, cron needs the secret, files restore the same ledger'
   await fresh.close();
 });
 
+test('owner invites: one-time, flat-bound, view-only, admin-controlled', async () => {
+  const admin = await login('admin', 'adminpass1');
+  const owner = await login('owner', 'ownerpass1');
+  assert.equal((await call(owner, 'POST', '/invites', { flat_id: 2 })).status, 403, 'owners cannot invite');
+  assert.equal((await call(owner, 'GET', '/invites')).status, 403);
+  assert.equal((await call(admin, 'POST', '/invites', { flat_id: 999 })).status, 400);
+
+  const inv = await (await call(admin, 'POST', '/invites', { flat_id: 2 })).json();
+  assert.ok(inv.token && inv.token.length >= 30);
+  const stored = await db.get('SELECT token_hash FROM invites WHERE id = $1', [inv.id]);
+  assert.notEqual(stored.token_hash, inv.token, 'raw token is not stored');
+
+  assert.equal((await json('POST', '/invite/check', { token: 'nope' })).status, 404);
+  const chk = await (await json('POST', '/invite/check', { token: inv.token })).json();
+  assert.equal(chk.flat_code, 'F2');
+
+  // bad input and a taken username do not use up the invite
+  assert.equal((await json('POST', '/invite/accept', { token: inv.token, display_name: 'B', username: 'x', password: 'longenough1' })).status, 400);
+  assert.equal((await json('POST', '/invite/accept', { token: inv.token, display_name: 'B', username: 'admin', password: 'longenough1' })).status, 400);
+  assert.equal((await json('POST', '/invite/accept', { token: inv.token, display_name: 'B', username: 'f2-new', password: 'short' })).status, 400);
+
+  // someone trying to sneak in an admin role gets a plain owner login
+  const ok = await json('POST', '/invite/accept', { token: inv.token, display_name: 'B Owner', username: 'F2-New', password: 'longenough1', role: 'admin' });
+  assert.equal(ok.status, 201, await ok.text());
+  const cookie = ok.headers.get('set-cookie').split(';')[0];
+  const meNew = await (await call(cookie, 'GET', '/me')).json();
+  assert.equal(meNew.username, 'f2-new');
+  assert.equal(meNew.role, 'owner');
+  assert.equal(meNew.flat_id, 2);
+  assert.equal((await call(cookie, 'POST', '/transactions', { type: 'EXP', txn_date: '2026-12-01', category_id: 1, maint_amount: 5 })).status, 403);
+
+  // one-time
+  assert.equal((await json('POST', '/invite/check', { token: inv.token })).status, 410);
+  assert.equal((await json('POST', '/invite/accept', { token: inv.token, display_name: 'X', username: 'second', password: 'longenough1' })).status, 410);
+
+  // cancelled and expired links don't work; used ones can't be cancelled
+  const inv2 = await (await call(admin, 'POST', '/invites', { flat_id: 1 })).json();
+  assert.equal((await call(admin, 'POST', `/invites/${inv2.id}/cancel`, {})).status, 200);
+  assert.equal((await json('POST', '/invite/accept', { token: inv2.token, display_name: 'X', username: 'cancelled1', password: 'longenough1' })).status, 410);
+  assert.equal((await call(admin, 'POST', `/invites/${inv.id}/cancel`, {})).status, 400);
+  const inv3 = await (await call(admin, 'POST', '/invites', { flat_id: 1 })).json();
+  await db.run('UPDATE invites SET expires_at = $1 WHERE id = $2', [Date.now() - 1000, inv3.id]);
+  assert.equal((await json('POST', '/invite/check', { token: inv3.token })).status, 410);
+
+  const list = await (await call(admin, 'GET', '/invites')).json();
+  assert.deepEqual(list.map((i) => i.status).sort(), ['cancelled', 'expired', 'used']);
+  assert.equal(list.find((i) => i.id === inv.id).used_by_username, 'f2-new');
+  assert.ok(!list.some((i) => 'token' in i || 'token_hash' in i), 'list never exposes tokens');
+});
+
 const SAMPLE = process.env.SAMPLE_XLSX;
 test('imports the original sample workbook', { skip: !SAMPLE || !fs.existsSync(SAMPLE || '') }, async () => {
   const fresh = await connect({ databaseUrl: '', dataDir: ':memory:' });

@@ -19,6 +19,8 @@ association's actual accounts and the real login accounts created by flat owners
 - **Imports must stay add-only.** The owner had the "replace all transactions" option removed;
   do not reintroduce any bulk delete/replace path.
 - Every owner may see every flat's dues (owner's decision, 2 Dec 2026).
+- Owners join only through one-time, flat-bound invite links created by an admin; invite sign-ups are
+  always role `owner`. Do not add open self-registration. Only the owner and one other person are admins.
 - **Ask the owner before deploying.** The production branch currently deploys on every push.
 - Never commit exported workbooks or any owner names, payments or credentials to this repository.
 

@@ -68,6 +68,13 @@ Owners sign in with a temporary password and must change it first.
 - Needs `BLOB_READ_WRITE_TOKEN` (set by connecting the Blob store to the project) and `CRON_SECRET`
   (Vercel sends it to the cron endpoint).
 
+### Owner logins (invite links)
+
+Owners get view-only logins through personal invite links: **Users → Invite owners → Invite link**
+for a flat, then share the message on WhatsApp. A link belongs to one flat, works once, expires in
+7 days, and can be cancelled while unused. Only a hash of the link's token is stored. Admins can
+still add users manually.
+
 ### Importing
 
 Import only **adds** entries. Entries already in the ledger are skipped, existing owner names are
